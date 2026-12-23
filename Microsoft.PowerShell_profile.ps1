@@ -302,6 +302,7 @@ function Test-ProfileUpdateDue {
     )
 
     if ($script:CTTOptions.FastChecks) {
+        if ($IntervalDays -lt 0) { return $true }
         try {
             $last = [datetime]::ParseExact([IO.File]::ReadAllText($Path).Trim(), 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
             return ([datetime]::Today - $last).Days -ge $IntervalDays
@@ -393,8 +394,8 @@ function Start-CTTProfileUpdate {
     $target = $PROFILE.CurrentUserCurrentHost
     $url = "$repo_root/powershell-profile/main/Microsoft.PowerShell_profile.ps1"
     # The worker must not use the caller's runspace or dot-source downloaded code.
-    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath,([IO.File]::Exists($script:CTTSettingsFile)) -ScriptBlock {
-        param($target, $url, $stamp, $hasSettings)
+    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath,$script:CTTSettingsFile -ScriptBlock {
+        param($target, $url, $stamp, $settings)
         $ErrorActionPreference = 'Stop'
         $lock = $client = $temp = $null
         try {
@@ -414,7 +415,8 @@ function Start-CTTProfileUpdate {
                 if ($errors.Count -or 'Update-Profile' -notin $functions) {
                     throw 'Incompatible profile. Keeping the current version.'
                 }
-                if ($hasSettings -and 'Optimize-Profile' -notin $functions) {
+                # Check now, because the first settings may have been saved during the download.
+                if ([IO.File]::Exists($settings) -and 'Optimize-Profile' -notin $functions) {
                     Write-Warning 'Skipping older profile without Optimize-Profile.'
                 } else {
                     $temp = "$target.$([guid]::NewGuid()).tmp"

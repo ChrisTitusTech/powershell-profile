@@ -50,6 +50,8 @@ try {
     Assert-ProfileTest (!(Test-ProfileUpdateDue $stamp 7)) 'Fresh date should skip'
     [IO.File]::WriteAllText($stamp, [datetime]::Today.AddDays(-7).ToString('yyyy-MM-dd'))
     Assert-ProfileTest (Test-ProfileUpdateDue $stamp 7) 'Seven days should trigger an update'
+    [IO.File]::WriteAllText($stamp, [datetime]::Today.AddDays(10).ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture))
+    Assert-ProfileTest (Test-ProfileUpdateDue $stamp -5) 'A negative interval should always trigger an update'
 
     function Test-InteractiveShell { $true }
     # A relative editor path must keep working from other folders.
@@ -118,6 +120,29 @@ try {
     function Save-UriToFile($Uri, $OutFile) { [IO.File]::WriteAllText($OutFile, 'function Update-Profile {}') }
     Assert-ProfileTest (Update-Profile -WarningAction SilentlyContinue) 'An older remote version should count as checked'
     Assert-ProfileTest ([IO.File]::ReadAllText($target) -ceq $content) 'An older remote version replaced the profile'
+
+    # The same applies when the first settings are saved while the background download is pending.
+    $settings = [IO.File]::ReadAllText($script:CTTSettingsFile)
+    [IO.File]::Delete($script:CTTSettingsFile)
+    $timeFilePath = $stamp
+    $web = [Net.HttpListener]::new()
+    $port = Get-Random -Minimum 20000 -Maximum 40000
+    $web.Prefixes.Add("http://127.0.0.1:$port/")
+    $web.Start()
+    try {
+        $repo_root = "http://127.0.0.1:$port"
+        Start-CTTProfileUpdate
+        $pending = $web.GetContextAsync()
+        Assert-ProfileTest ($pending.Wait(10000)) 'The worker did not contact the server'
+        [IO.File]::WriteAllText($script:CTTSettingsFile, $settings)
+        $bytes = [Text.Encoding]::UTF8.GetBytes('function Update-Profile {}')
+        $pending.Result.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+        $pending.Result.Response.Close()
+        $job = Get-Job -Name CTT-Update | Wait-Job -Timeout 10
+        Assert-ProfileTest ($job.State -eq 'Completed') 'The background update did not finish'
+        Remove-Job $job
+    } finally { $web.Stop() }
+    Assert-ProfileTest ([IO.File]::ReadAllText($target) -ceq $content) 'A background update ignored new settings'
 
 
     function Test-InteractiveShell { $true }
