@@ -440,6 +440,8 @@ function Invoke-ScheduledProfileUpdate {
 
     # Windows PowerShell 5.1 has no Start-ThreadJob and falls back to a bounded download.
     if (!${function:Update-Profile_Override} -and $PSVersionTable.PSEdition -eq 'Core') {
+        # The worker does not share this session's location.
+        $script:timeFilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($timeFilePath)
         # Loading the job module takes a moment. Wait for the first idle prompt.
         Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action { Start-CTTProfileUpdate }
         return
