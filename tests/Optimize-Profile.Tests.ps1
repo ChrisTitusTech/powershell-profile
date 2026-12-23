@@ -38,6 +38,9 @@ try {
     Assert-ProfileTest ($state.Editor -eq 'pwsh' -and $state.LazyIcons -and $state.FastChecks) 'Options missing'
     Assert-ProfileTest (!$state.Predictor -and !$state.LazyChocolatey) 'Independent choices failed'
     Assert-ProfileTest (![IO.File]::Exists($script:CTTZoxideCache)) 'Unexpected cache'
+    $EDITOR_Override = $null
+    $script:CTTOptions = @{ Editor = $state.Editor; EditorPath = $state.EditorPath }
+    Assert-ProfileTest ((Resolve-Editor) -eq $state.EditorPath -and [IO.Path]::IsPathRooted($state.EditorPath)) 'The editor must resolve to its path'
     . $testProfile
     Assert-ProfileTest ($EDITOR -eq 'my-test-editor') 'Saved settings superseded an override'
     Assert-ProfileTest ($script:CTTOptions.FastChecks) 'Preferences were not loaded'
@@ -82,10 +85,33 @@ try {
         [IO.File]::Delete($script:CTTSettingsFile)
         Update-CTTCache
         Assert-ProfileTest (![IO.File]::Exists($script:CTTSettingsFile)) 'Rebuilding the cache restored removed settings'
+
+        # Changes made by another session while the tool runs must survive.
+        $script:CTTOptions = @{}
         [IO.File]::WriteAllText($script:CTTSettingsFile, $settings)
+        [IO.File]::WriteAllText($tool, "@del `"$script:CTTSettingsFile`"`r`n@echo `$null`r`n")
+        Update-CTTCache
+        Assert-ProfileTest (![IO.File]::Exists($script:CTTSettingsFile)) 'Rebuilding the cache undid a concurrent reset'
+        [IO.File]::WriteAllText($script:CTTSettingsFile, $settings)
+        $other = Join-Path $folder 'other.json'
+        [IO.File]::WriteAllText($other, $settings.Replace('pwsh', 'code'))
+        [IO.File]::WriteAllText($tool, "@copy /y `"$other`" `"$script:CTTSettingsFile`" >nul`r`n@echo `$null`r`n")
+        Update-CTTCache
+        $state = Optimize-Profile -Status
+        Assert-ProfileTest ($state.Editor -eq 'code' -and $state.CacheZoxidePath -eq $tool) 'Rebuilding the cache lost a concurrent change'
+
+        # Another installation that comes first on PATH replaces the cached one.
+        [IO.File]::WriteAllText($tool, "@echo `$null`r`n")
+        $script:CTTStale = @()
+        $script:CTTOptions = @{ CacheZoxide = $true; CacheZoxidePath = 'C:\other\zoxide.exe' }
+        [IO.File]::WriteAllText($script:CTTSettingsFile, '{"Version":1,"CacheZoxide":true,"CacheZoxidePath":"C:\\other\\zoxide.exe"}')
+        Update-CTTCache
+        Assert-ProfileTest ((Optimize-Profile -Status).CacheZoxidePath -eq $tool) 'The cache kept using another installation'
     } finally { $env:PATH = $savedPath }
 
-    # A remote version without the wizard must not replace a configured profile.
+    # A remote version without the wizard must not replace a configured profile, even in the session
+    # that saved the first settings.
+    $script:CTTOptions = @{}
     $PROFILE = [pscustomobject]@{ CurrentUserCurrentHost = (Join-Path $folder 'target.ps1') }
     $target = $PROFILE.CurrentUserCurrentHost
     [IO.File]::WriteAllText($target, $content)

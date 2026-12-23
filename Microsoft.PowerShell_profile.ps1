@@ -221,6 +221,8 @@ function Set-CTTCache($Choices, [string]$Option) {
 
     $tool = if ($Option -eq 'CacheZoxide') { 'zoxide' } else { 'oh-my-posh' }
     $exe = (Get-Command $tool -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    # Read the dates first. A file replaced while the cache is built must count as changed.
+    $exeTime = [IO.File]::GetLastWriteTimeUtc($exe).Ticks
     if ($tool -eq 'zoxide') {
         $init = & $exe init --cmd z powershell | Out-String
         if ($LASTEXITCODE -or !$init.Trim()) { throw 'zoxide init failed.' }
@@ -230,6 +232,7 @@ function Set-CTTCache($Choices, [string]$Option) {
     } else {
         $theme = Resolve-OhMyPoshTheme
         if (!$theme) { throw 'Missing theme.' }
+        $themeTime = [IO.File]::GetLastWriteTimeUtc($theme).Ticks
         $init = & $exe init pwsh --config $theme | Out-String
         # Only reuse a recognized file-based initialization. Never reuse a session ID.
         if ($LASTEXITCODE -or $init -notmatch "& '([^']+[\\/]init\.\d+\.ps1)'\s*$" -or ![IO.File]::Exists($Matches[1])) {
@@ -242,28 +245,37 @@ function Set-CTTCache($Choices, [string]$Option) {
             $config.blocks[0].segments[0].type -eq 'path' -and $config.blocks[0].segments[1].type -eq 'git' -and
             !$config.async -and !$config.streaming -and !$config.transient_prompt -and !$config.shell_integration)
         $Choices.Theme = $theme
-        $Choices.ThemeTime = [IO.File]::GetLastWriteTimeUtc($theme).Ticks
+        $Choices.ThemeTime = $themeTime
     }
     $Choices[$Option + 'Path'] = $exe
-    $Choices[$Option + 'Time'] = [IO.File]::GetLastWriteTimeUtc($exe).Ticks
+    $Choices[$Option + 'Time'] = $exeTime
 }
 
 function Update-CTTCache {
-    # Runs at the first idle prompt after a cached tool or theme changed. A failure keeps the normal
-    # initialization and is retried in the next session.
+    # Runs at the first idle prompt and rebuilds the cache of any tool or theme that changed.
+    # A failure keeps the normal initialization and is retried in the next session.
     $exitCode = $global:LASTEXITCODE
     try {
-        # Another session may have saved different preferences.
-        $saved = [IO.File]::ReadAllText($script:CTTSettingsFile) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
-        $updated = $false
-        foreach ($option in $script:CTTStale) {
-            if (!$saved[$option]) { continue }
+        if (![IO.File]::Exists($script:CTTSettingsFile)) { return }
+        $stale = @($script:CTTStale)
+        foreach ($option in 'CachePrompt','CacheZoxide') {
+            if (!$script:CTTOptions[$option] -or $option -in $stale) { continue }
+            # Another installation may now come first on PATH. Searching for it would slow down startup.
+            $tool = if ($option -eq 'CacheZoxide') { 'zoxide' } else { 'oh-my-posh' }
+            $app = Get-Command $tool -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+            if ($app -and $app.Source -ne $script:CTTOptions[$option + 'Path']) { $stale += $option }
+        }
+        foreach ($option in $stale) {
             try {
-                Set-CTTCache $saved $option
-                $updated = $true
+                $cache = @{}
+                Set-CTTCache $cache $option
+                # Another session may have changed or removed the settings in the meantime.
+                $saved = [IO.File]::ReadAllText($script:CTTSettingsFile) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+                if (!$saved[$option]) { continue }
+                foreach ($key in $cache.Keys) { $saved[$key] = $cache[$key] }
+                Save-CTTText $script:CTTSettingsFile ($saved | ConvertTo-Json)
             } catch { Write-Verbose "$option - $_" }
         }
-        if ($updated) { Save-CTTText $script:CTTSettingsFile ($saved | ConvertTo-Json) }
     } catch { Write-Verbose $_ }
     finally { $global:LASTEXITCODE = $exitCode }
 }
@@ -341,7 +353,7 @@ function Update-Profile {
     try {
         Save-UriToFile -Uri $url -OutFile $tempFile
 
-        if (!$Force -and $script:CTTOptions.Count -and
+        if (!$Force -and [IO.File]::Exists($script:CTTSettingsFile) -and
             [IO.File]::ReadAllText($tempFile) -notmatch '(?m)^function Optimize-Profile\b') {
             Write-Warning 'The remote version lacks Optimize-Profile. Keeping the current profile.'
             return $true
@@ -381,7 +393,7 @@ function Start-CTTProfileUpdate {
     $target = $PROFILE.CurrentUserCurrentHost
     $url = "$repo_root/powershell-profile/main/Microsoft.PowerShell_profile.ps1"
     # The worker must not use the caller's runspace or dot-source downloaded code.
-    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath,$script:CTTOptions.Count -ScriptBlock {
+    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath,([IO.File]::Exists($script:CTTSettingsFile)) -ScriptBlock {
         param($target, $url, $stamp, $hasSettings)
         $ErrorActionPreference = 'Stop'
         $lock = $client = $temp = $null
@@ -572,7 +584,8 @@ function Resolve-Editor {
     }
 
     if ($script:CTTOptions.Editor -and [IO.File]::Exists($script:CTTOptions.EditorPath)) {
-        return $script:CTTOptions.Editor
+        # A bare name would fail for vim, because the vim alias would point to itself.
+        return $script:CTTOptions.EditorPath
     }
 
     foreach ($candidate in 'nvim', 'pvim', 'vim', 'vi', 'code', 'codium', 'notepad++', 'sublime_text') {
@@ -1103,7 +1116,12 @@ function Initialize-PromptTool {
                             return $output
                         }
                     } catch { Write-Verbose $_ }
-                    finally { $first.Process.Dispose() }
+                    finally {
+                        # Disposing does not stop a renderer that took too long.
+                        try { if ($first.Started.Wait(1000) -and !$first.Process.HasExited) { $first.Process.Kill($true) } }
+                        catch { Write-Verbose $_ }
+                        $first.Process.Dispose()
+                    }
                 }
                 Initialize-CTTPrompt
                 & $script:CTTPoshPrompt
@@ -1132,7 +1150,7 @@ function Initialize-PromptTool {
         Write-Warning 'zoxide is not installed. Run setup.ps1 to install dependencies.'
     }
 
-    if ($script:CTTStale) {
+    if ($script:CTTStale -or $script:CTTOptions.CachePrompt -or $script:CTTOptions.CacheZoxide) {
         Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action { Update-CTTCache }
     }
 }
