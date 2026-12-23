@@ -15,7 +15,7 @@ try {
     [IO.File]::WriteAllText($testProfile, $content)
     . $testProfile
     $stamp = Join-Path $folder 'stamp'
-    [IO.File]::WriteAllText($stamp, [datetime]::Today.AddDays(-7).ToString('yyyy-MM-dd'))
+    [IO.File]::WriteAllText($stamp, [datetime]::Today.AddDays(-7).ToString('yyyy-MM-dd', [cultureinfo]::InvariantCulture))
 
     $PROFILE = [pscustomobject]@{ CurrentUserCurrentHost = (Join-Path $folder 'target.ps1') }
     $target = $PROFILE.CurrentUserCurrentHost
@@ -32,7 +32,9 @@ try {
         Invoke-ScheduledProfileUpdate
         Assert-ProfileTest ($watch.ElapsedMilliseconds -lt 3000) 'An unresponsive server blocked startup'
         $job = Get-Job -Name CTT-Update
-        Start-Sleep -Milliseconds 1500
+        $connection = $listener.AcceptTcpClientAsync()
+        Assert-ProfileTest ($connection.Wait(10000)) 'The worker did not connect to the server'
+        Start-Sleep -Milliseconds 200
         Assert-ProfileTest ($job.State -eq 'Running') 'The worker should be waiting for the server'
         $watch.Restart()
         Stop-Job $job
@@ -52,7 +54,12 @@ try {
     $web.Start()
     try {
         $repo_root = "http://127.0.0.1:$port"
-        Start-CTTProfileUpdate
+        # A relative date file belongs to the session's location, not to the process folder.
+        Push-Location $folder
+        try {
+            $timeFilePath = 'stamp'
+            Invoke-ScheduledProfileUpdate
+        } finally { Pop-Location }
         $pending = $web.GetContextAsync()
         Assert-ProfileTest ($pending.Wait(10000)) 'The worker did not contact the server'
         $context = $pending.Result
@@ -66,7 +73,9 @@ try {
     Assert-ProfileTest ([IO.File]::ReadAllText($target) -ceq ($content + '# new version')) 'The background update was not installed'
     Assert-ProfileTest ([IO.File]::ReadAllText("$target.bak") -ceq $content) 'The previous profile was not saved'
     Assert-ProfileTest (!(Test-ProfileUpdateDue $stamp 7)) 'A completed update must record the date'
-    Invoke-ScheduledProfileUpdate
+    Assert-ProfileTest ([IO.File]::Exists("$target.updated")) 'The update notice was not created'
+    $notice = Invoke-ScheduledProfileUpdate 6>&1 | Out-String
+    Assert-ProfileTest ($notice -match 'Profile has been updated') 'The update notice was not shown'
     Assert-ProfileTest (![IO.File]::Exists("$target.updated")) 'The update notice was not cleared'
     Write-Host 'PASS: Update-Profile'
 } finally {
