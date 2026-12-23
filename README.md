@@ -27,6 +27,32 @@ The profile checks for a new version every seven days in a background job that s
 
 Manual `Update-Profile` downloads stop after ten seconds. Windows PowerShell 5.1 has no background job support for this and uses the same limit at startup. A custom `Update-Profile_Override` still runs in the current session.
 
+## Optional startup tuning
+
+The standard installation keeps the existing startup tools. To tune them, open a fresh interactive PowerShell 7 console and run `Optimize-Profile`. The wizard runs only on request.
+
+1. Pick an editor by number, enter an executable name or path, or keep automatic detection.
+2. Load Terminal-Icons when the first directory listing needs it.
+3. Load Chocolatey helpers on the first completion or `refreshenv` call.
+4. Reuse a compatible Oh My Posh initialization script. The standard path and Git theme can render its first prompt while the profile loads. The rest of Oh My Posh then loads at the first idle prompt.
+5. Cache the zoxide initializer.
+6. Use faster checks for local files and PSReadLine.
+7. Enable [CompletionPredictor](https://github.com/PowerShell/CompletionPredictor) for suggestions such as `cd vid` → `cd Videos` when that folder exists.
+
+Each choice is independent. Press Enter to keep the displayed choice. Review the summary and confirm before saving. Restart PowerShell to apply changes. Run the command again to change a selection.
+
+| Command | Effect |
+| --- | --- |
+| `Optimize-Profile` | Walk through setup again. |
+| `Optimize-Profile -Status` | Show saved preferences. |
+| `Optimize-Profile -Reset` | Confirm removal of the preferences and generated zoxide cache. |
+
+Preferences live in `CTT.optimizations.json` beside the profile. The optional zoxide cache is `CTT.zoxide.ps1`. Existing overrides in `CTTcustom.ps1` take priority. Keep these files local. If a cached tool or theme changes, the next session uses normal initialization and rebuilds the cache once the console is idle.
+
+CompletionPredictor requires PowerShell 7.2+ and PSReadLine 2.2.2+. When missing, the wizard asks separately before installing the module from PSGallery for the current user. The module loads at the first idle prompt. Resetting preferences leaves the installed module available for other profiles. Tab completion and history remain available without the plugin.
+
+To run the offline regression checks from the repository root, use `pwsh -NoProfile -File ./tests/Optimize-Profile.Tests.ps1`.
+
 ## What's Included
 
 - PSReadLine colors, list-view suggestions, and shell-friendly keybinds.

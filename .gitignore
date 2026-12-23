@@ -5,3 +5,5 @@ oldprofile.ps1
 *.ps1.bak
 *.ps1.updated
 *.ps1.update.lock
+CTT.optimizations.json
+CTT.zoxide.ps1

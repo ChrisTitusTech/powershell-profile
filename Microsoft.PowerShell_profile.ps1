@@ -11,10 +11,23 @@ function Enable-Tls12 {
 Enable-Tls12
 
 $script:ProfileRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Path $PROFILE.CurrentUserCurrentHost -Parent }
-$script:CustomProfile = Join-Path -Path $script:ProfileRoot -ChildPath 'CTTcustom.ps1'
+$script:CTTSettingsFile = [IO.Path]::Combine($script:ProfileRoot, 'CTT.optimizations.json')
+$script:CTTZoxideCache = [IO.Path]::Combine($script:ProfileRoot, 'CTT.zoxide.ps1')
+$script:CTTOptions = @{}
+$script:CTTStale = @()
+if ([IO.File]::Exists($script:CTTSettingsFile)) {
+    try {
+        $saved = [IO.File]::ReadAllText($script:CTTSettingsFile) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        if ($saved -is [Collections.IDictionary] -and $saved.Version -eq 1) { $script:CTTOptions = $saved }
+    } catch { Write-Warning 'Cannot read CTT.optimizations.json. Using defaults.' }
+}
 
-if (Test-Path -Path $script:CustomProfile -PathType Leaf) {
-    . $script:CustomProfile
+if ($script:CTTOptions.FastChecks) {
+    $script:CustomProfile = [IO.Path]::Combine($script:ProfileRoot, 'CTTcustom.ps1')
+    if ([IO.File]::Exists($script:CustomProfile)) { . $script:CustomProfile }
+} else {
+    $script:CustomProfile = Join-Path -Path $script:ProfileRoot -ChildPath 'CTTcustom.ps1'
+    if (Test-Path -Path $script:CustomProfile -PathType Leaf) { . $script:CustomProfile }
 }
 
 function Test-InteractiveShell {
@@ -74,8 +87,12 @@ function Get-UriContent {
 $isInteractiveShell = Test-InteractiveShell
 $debug = if ($null -ne $debug_Override) { [bool]$debug_Override } else { $false }
 $repo_root = if ($repo_root_Override) { $repo_root_Override } else { 'https://raw.githubusercontent.com/ChrisTitusTech' }
-$profileDir = Get-ProfileDir
-$timeFilePath = if ($timeFilePath_Override) { $timeFilePath_Override } else { Join-Path $profileDir 'LastExecutionTime.txt' }
+$profileDir = if ($script:CTTOptions.FastChecks -and $PSVersionTable.PSEdition -eq 'Core') {
+    [IO.Path]::Combine([Environment]::GetFolderPath('MyDocuments'), 'PowerShell')
+} else { Get-ProfileDir }
+$timeFilePath = if ($timeFilePath_Override) { $timeFilePath_Override }
+    elseif ($script:CTTOptions.FastChecks) { [IO.Path]::Combine($profileDir, 'LastExecutionTime.txt') }
+    else { Join-Path $profileDir 'LastExecutionTime.txt' }
 $updateInterval = if ($null -ne $updateInterval_Override) { [int]$updateInterval_Override } else { 7 }
 $showHelpOnLaunch = if ($null -ne $show_help_Override) { [bool]$show_help_Override } else { $false }
 
@@ -96,11 +113,188 @@ if ($debug) {
     Debug-Message
 }
 
+# setup.ps1 installs a single script. Keep the wizard dormant until explicitly requested.
+function Optimize-Profile {
+    [CmdletBinding(DefaultParameterSetName = 'Setup')]
+    param(
+        [Parameter(ParameterSetName = 'Reset')][switch]$Reset,
+        [Parameter(ParameterSetName = 'Status')][switch]$Status
+    )
+
+    $ErrorActionPreference = 'Stop'
+    if ($PSVersionTable.PSEdition -ne 'Core') { throw 'Optimize-Profile requires PowerShell 7.' }
+    function Confirm-Option($question, $enabled = $false) {
+        $hint = if ($enabled) { '[Y/n]' } else { '[y/N]' }
+        while ($true) {
+            switch -Regex ((Read-Host "$question $hint").Trim()) {
+                '^$' { return [bool]$enabled }
+                '^(y|yes)$' { return $true }
+                '^(n|no)$' { return $false }
+            }
+        }
+    }
+
+    $path = $script:CTTSettingsFile
+    if ($Status) {
+        if ([IO.File]::Exists($path)) { Get-Content -LiteralPath $path -Raw | ConvertFrom-Json }
+        else { Write-Host 'Using profile defaults.' }
+        return
+    }
+    if ($Reset) {
+        if ([IO.File]::Exists($path) -and (Confirm-Option 'Restore profile defaults?')) {
+            [IO.File]::Delete($path)
+            [IO.File]::Delete($script:CTTZoxideCache)
+            Write-Host 'Restart PowerShell.'
+        }
+        return
+    }
+    if (-not (Test-InteractiveShell)) { throw 'Run Optimize-Profile in an interactive PowerShell console.' }
+
+    Write-Host 'Profile setup. Ctrl+C cancels before saving.'
+    $choices = [ordered]@{ Version = 1 }
+    $editors = @('code','codium','nvim','vim','notepad++','sublime_text','notepad')
+    Write-Host '1/7  Editor   0 = Auto'
+    for ($i = 0; $i -lt $editors.Count; $i++) { Write-Host "  $($i + 1)  $($editors[$i])" }
+    $defaultEditor = if ($script:CTTOptions.Editor) { $script:CTTOptions.Editor } else { '0' }
+    while ($true) {
+        $name = (Read-Host "Number, command or path [$defaultEditor]").Trim().Trim('"')
+        if (!$name) { $name = $defaultEditor }
+        if ($name -eq '0') { break }
+        if ($name -match '^[1-7]$') { $name = $editors[[int]$name - 1] }
+        $app = Get-Command -Name ([WildcardPattern]::Escape($name)) -CommandType Application,ExternalScript -ErrorAction Ignore | Select-Object -First 1
+        if ($app) {
+            # A relative path would only work from the current folder.
+            $choices.Editor = if ($name -match '[\\/]') { $app.Source } else { $name }
+            $choices.EditorPath = $app.Source
+            break
+        }
+        Write-Warning 'Editor not found.'
+    }
+
+    $questions = [ordered]@{
+        LazyIcons = 'Load Terminal-Icons on the first listing?'
+        LazyChocolatey = 'Load Chocolatey helpers on first use?'
+        CachePrompt = 'Reuse the Oh My Posh initialization script?'
+        CacheZoxide = 'Cache zoxide initialization?'
+        FastChecks = 'Use fast file and PSReadLine checks?'
+        Predictor = 'Suggest directories and commands with CompletionPredictor?'
+    }
+    $i = 1
+    foreach ($key in $questions.Keys) {
+        $i++
+        $choices[$key] = Confirm-Option "$i/7  $($questions[$key])" $script:CTTOptions[$key]
+    }
+    [pscustomobject]$choices | Format-List | Out-Host
+    if (!(Confirm-Option 'Save these choices?')) { return }
+
+    if ($choices.Predictor) {
+        $readLine = Get-Module PSReadLine
+        if ($PSVersionTable.PSVersion -lt [version]'7.2' -or $readLine.Version -lt [version]'2.2.2') {
+            Write-Warning 'CompletionPredictor requires PowerShell 7.2+ and PSReadLine 2.2.2+.'
+            $choices.Predictor = $false
+        } elseif (!(Get-Module -ListAvailable CompletionPredictor)) {
+            $choices.Predictor = Confirm-Option 'Install CompletionPredictor from PSGallery for this user?'
+            if ($choices.Predictor) {
+                try { Install-Module CompletionPredictor -Scope CurrentUser -Repository PSGallery -ErrorAction Stop }
+                catch { Write-Warning $_; $choices.Predictor = $false }
+            }
+        }
+    }
+    foreach ($option in 'LazyIcons','CachePrompt','CacheZoxide') {
+        if (!$choices[$option]) { continue }
+        try { Set-CTTCache $choices $option }
+        catch {
+            $choices[$option] = $false
+            Write-Warning "$option - $_"
+        }
+    }
+    Save-CTTText $path ($choices | ConvertTo-Json)
+    Write-Host 'Saved. Restart PowerShell to apply.'
+}
+
+function Set-CTTCache($Choices, [string]$Option) {
+    if ($Option -eq 'LazyIcons') {
+        $icons = Get-Module -ListAvailable Terminal-Icons | Select-Object -First 1
+        if ($icons) { $Choices.IconFormat = [IO.Path]::Combine($icons.ModuleBase, 'Terminal-Icons.format.ps1xml') }
+        return
+    }
+
+    $tool = if ($Option -eq 'CacheZoxide') { 'zoxide' } else { 'oh-my-posh' }
+    $exe = (Get-Command $tool -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    if ($tool -eq 'zoxide') {
+        $init = & $exe init --cmd z powershell | Out-String
+        if ($LASTEXITCODE -or !$init.Trim()) { throw 'zoxide init failed.' }
+        $null = [scriptblock]::Create($init)
+        Save-CTTText $script:CTTZoxideCache $init
+        $Choices.ZoxideEnvironment = "$env:_ZO_ECHO|$env:_ZO_RESOLVE_SYMLINKS|$env:_ZO_EXCLUDE_DIRS"
+    } else {
+        $theme = Resolve-OhMyPoshTheme
+        if (!$theme) { throw 'Missing theme.' }
+        $init = & $exe init pwsh --config $theme | Out-String
+        # Only reuse a recognized file-based initialization. Never reuse a session ID.
+        if ($LASTEXITCODE -or $init -notmatch "& '([^']+[\\/]init\.\d+\.ps1)'\s*$" -or ![IO.File]::Exists($Matches[1])) {
+            throw 'Unrecognized Oh My Posh init format.'
+        }
+        $Choices.PromptScript = $Matches[1]
+        $Choices.SecondaryPrompt = (& $exe print secondary --config $theme --shell=pwsh) -join "`n"
+        $config = Get-Content -LiteralPath $theme -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $Choices.ParallelPrompt = ($config.blocks.Count -eq 1 -and $config.blocks[0].segments.Count -eq 2 -and
+            $config.blocks[0].segments[0].type -eq 'path' -and $config.blocks[0].segments[1].type -eq 'git' -and
+            !$config.async -and !$config.streaming -and !$config.transient_prompt -and !$config.shell_integration)
+        $Choices.Theme = $theme
+        $Choices.ThemeTime = [IO.File]::GetLastWriteTimeUtc($theme).Ticks
+    }
+    $Choices[$Option + 'Path'] = $exe
+    $Choices[$Option + 'Time'] = [IO.File]::GetLastWriteTimeUtc($exe).Ticks
+}
+
+function Update-CTTCache {
+    # Runs at the first idle prompt after a cached tool or theme changed. A failure keeps the normal
+    # initialization and is retried in the next session.
+    $exitCode = $global:LASTEXITCODE
+    try {
+        # Another session may have saved different preferences.
+        $saved = [IO.File]::ReadAllText($script:CTTSettingsFile) | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+        $updated = $false
+        foreach ($option in $script:CTTStale) {
+            if (!$saved[$option]) { continue }
+            try {
+                Set-CTTCache $saved $option
+                $updated = $true
+            } catch { Write-Verbose "$option - $_" }
+        }
+        if ($updated) { Save-CTTText $script:CTTSettingsFile ($saved | ConvertTo-Json) }
+    } catch { Write-Verbose $_ }
+    finally { $global:LASTEXITCODE = $exitCode }
+}
+
+function Save-CTTText([string]$Path, [string]$Text) {
+    $temp = "$Path.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllText($temp, $Text)
+        [IO.File]::Move($temp, $Path, $true)
+    } finally { if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) } }
+}
+
+function Test-CTTCache($option) {
+    $exe = $script:CTTOptions[$option + 'Path']
+    return $script:CTTOptions[$option] -and [IO.File]::Exists($exe) -and
+        [IO.File]::GetLastWriteTimeUtc($exe).Ticks -eq $script:CTTOptions[$option + 'Time']
+}
+
+
 function Test-ProfileUpdateDue {
     param(
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][int]$IntervalDays
     )
+
+    if ($script:CTTOptions.FastChecks) {
+        try {
+            $last = [datetime]::ParseExact([IO.File]::ReadAllText($Path).Trim(), 'yyyy-MM-dd', [cultureinfo]::InvariantCulture)
+            return ([datetime]::Today - $last).Days -ge $IntervalDays
+        } catch { return $true }
+    }
 
     if ($IntervalDays -lt 0 -or -not (Test-Path -Path $Path -PathType Leaf)) {
         return $true
@@ -147,6 +341,12 @@ function Update-Profile {
     try {
         Save-UriToFile -Uri $url -OutFile $tempFile
 
+        if (!$Force -and $script:CTTOptions.Count -and
+            [IO.File]::ReadAllText($tempFile) -notmatch '(?m)^function Optimize-Profile\b') {
+            Write-Warning 'The remote version lacks Optimize-Profile. Keeping the current profile.'
+            return $true
+        }
+
         $targetExists = Test-Path -Path $target -PathType Leaf
         $oldHash = if ($targetExists) { (Get-FileHash -Path $target).Hash } else { $null }
         $newHash = (Get-FileHash -Path $tempFile).Hash
@@ -181,8 +381,8 @@ function Start-CTTProfileUpdate {
     $target = $PROFILE.CurrentUserCurrentHost
     $url = "$repo_root/powershell-profile/main/Microsoft.PowerShell_profile.ps1"
     # The worker must not use the caller's runspace or dot-source downloaded code.
-    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath -ScriptBlock {
-        param($target, $url, $stamp)
+    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath,$script:CTTOptions.Count -ScriptBlock {
+        param($target, $url, $stamp, $hasSettings)
         $ErrorActionPreference = 'Stop'
         $lock = $client = $temp = $null
         try {
@@ -202,11 +402,15 @@ function Start-CTTProfileUpdate {
                 if ($errors.Count -or 'Update-Profile' -notin $functions) {
                     throw 'Incompatible profile. Keeping the current version.'
                 }
-                $temp = "$target.$([guid]::NewGuid()).tmp"
-                [IO.File]::WriteAllText($temp, $text)
-                if ([IO.File]::ReadAllText($target) -cne $current -or (Get-Item -LiteralPath $target).LinkType) { return }
-                [IO.File]::Replace($temp, $target, "$target.bak")
-                [IO.File]::WriteAllText("$target.updated", '')
+                if ($hasSettings -and 'Optimize-Profile' -notin $functions) {
+                    Write-Warning 'Skipping older profile without Optimize-Profile.'
+                } else {
+                    $temp = "$target.$([guid]::NewGuid()).tmp"
+                    [IO.File]::WriteAllText($temp, $text)
+                    if ([IO.File]::ReadAllText($target) -cne $current -or (Get-Item -LiteralPath $target).LinkType) { return }
+                    [IO.File]::Replace($temp, $target, "$target.bak")
+                    [IO.File]::WriteAllText("$target.updated", '')
+                }
             }
             $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stamp))
             [IO.File]::WriteAllText($stamp, [datetime]::Today.ToString('yyyy-MM-dd',[cultureinfo]::InvariantCulture))
@@ -219,6 +423,7 @@ function Start-CTTProfileUpdate {
     } | Out-Null
 }
 
+
 function Invoke-ScheduledProfileUpdate {
     $notice = "$($PROFILE.CurrentUserCurrentHost).updated"
     if ($isInteractiveShell -and [IO.File]::Exists($notice)) {
@@ -228,8 +433,8 @@ function Invoke-ScheduledProfileUpdate {
 
     if ($debug -or
         -not $isInteractiveShell -or
-        (Test-ProfileIsSymlink) -or
-        -not (Test-ProfileUpdateDue -Path $timeFilePath -IntervalDays $updateInterval)) {
+        -not (Test-ProfileUpdateDue -Path $timeFilePath -IntervalDays $updateInterval) -or
+        (Test-ProfileIsSymlink)) {
         return
     }
 
@@ -309,31 +514,63 @@ function Clear-Cache {
     }
 }
 
+function Initialize-CTTIcon {
+    if (!$script:CTTIconsPending) { return }
+    $script:CTTIconsPending = $false
+    # The format file calls Terminal-Icons\Format-TerminalIcons on first display.
+    Update-FormatData -PrependPath $script:CTTOptions.IconFormat
+}
+
 function Initialize-OptionalModule {
     if (-not $isInteractiveShell) {
         return
     }
 
-    if (Get-Module -ListAvailable -Name Terminal-Icons) {
+    if ($script:CTTOptions.LazyIcons -and [IO.File]::Exists($script:CTTOptions.IconFormat) -and $PSModuleAutoLoadingPreference -ne 'None') {
+        # Registering the format file is slow enough to notice, so wait for the first idle prompt.
+        $script:CTTIconsPending = $true
+        Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action { Initialize-CTTIcon }
+    } elseif (Get-Module -ListAvailable -Name Terminal-Icons) {
+        if ($script:CTTOptions.LazyIcons) { $script:CTTStale += 'LazyIcons' }
         Import-Module -Name Terminal-Icons -ErrorAction SilentlyContinue
     } elseif ($isInteractiveShell) {
         Write-Warning 'Terminal-Icons module is not installed. Run setup.ps1 to install dependencies.'
     }
 
     $chocolateyProfile = if ($env:ChocolateyInstall) {
-        Join-Path $env:ChocolateyInstall 'helpers\chocolateyProfile.psm1'
+        [IO.Path]::Combine($env:ChocolateyInstall, 'helpers\chocolateyProfile.psm1')
     } else {
         $null
     }
 
-    if ($chocolateyProfile -and (Test-Path -Path $chocolateyProfile -PathType Leaf)) {
-        Import-Module $chocolateyProfile -ErrorAction SilentlyContinue
+    if ($chocolateyProfile -and [IO.File]::Exists($chocolateyProfile)) {
+        if (!$script:CTTOptions.LazyChocolatey) {
+            Import-Module $chocolateyProfile -ErrorAction SilentlyContinue
+            return
+        }
+        function global:Update-SessionEnvironment {
+            Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1" -Global -ErrorAction Stop
+            chocolateyProfile\Update-SessionEnvironment @args
+        }
+        Set-Alias -Name refreshenv -Value Update-SessionEnvironment -Scope Global
+        Register-ArgumentCompleter -Native -CommandName choco,choco.exe -ScriptBlock {
+            param($word, $ast, $cursor)
+            Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1" -Global -ErrorAction Stop
+            & (Get-Module chocolateyProfile) {
+                param($line, $pos)
+                ChocolateyTabExpansion ($line.Substring(0, [Math]::Min($line.Length, $pos)).PadRight($pos))
+            } ([string]$ast) $cursor
+        }
     }
 }
 
 function Resolve-Editor {
     if ($EDITOR_Override) {
         return $EDITOR_Override
+    }
+
+    if ($script:CTTOptions.Editor -and [IO.File]::Exists($script:CTTOptions.EditorPath)) {
+        return $script:CTTOptions.Editor
     }
 
     foreach ($candidate in 'nvim', 'pvim', 'vim', 'vi', 'code', 'codium', 'notepad++', 'sublime_text') {
@@ -655,7 +892,7 @@ function Set-PredictionSource {
     [CmdletBinding(SupportsShouldProcess)]
     param()
 
-    if (Get-Command -Name 'Set-PredictionSource_Override' -ErrorAction SilentlyContinue) {
+    if (${function:Set-PredictionSource_Override} -or (!$script:CTTOptions.FastChecks -and (Get-Command -Name 'Set-PredictionSource_Override' -ErrorAction SilentlyContinue))) {
         Set-PredictionSource_Override
         return
     }
@@ -670,7 +907,9 @@ function Set-PredictionSource {
 }
 
 function Initialize-PSReadLine {
-    if (-not $isInteractiveShell -or -not (Get-Module -ListAvailable -Name PSReadLine)) {
+    if (!$isInteractiveShell) { return }
+    $bundled = $script:CTTOptions.FastChecks -and [IO.File]::Exists("$PSHOME\Modules\PSReadLine\PSReadLine.psd1")
+    if (!$bundled -and !(Get-Module -ListAvailable -Name PSReadLine)) {
         return
     }
 
@@ -712,7 +951,24 @@ function Initialize-PSReadLine {
         $line -notmatch '(?i)(password|secret|token|apikey|connectionstring)'
     }
 
+    if ($script:CTTIconsPending -and !$script:CTTReadLine -and $function:PSConsoleHostReadLine) {
+        # The first command can run before the console is ever idle. Register the icons once it is read.
+        $script:CTTReadLine = $function:PSConsoleHostReadLine
+        function global:PSConsoleHostReadLine {
+            & $script:CTTReadLine
+            Initialize-CTTIcon
+        }
+    }
+
     Set-PredictionSource
+    if ($script:CTTOptions.Predictor -and $PSVersionTable.PSVersion -ge [version]'7.2' -and
+        (Get-Module PSReadLine).Version -ge [version]'2.2.2') {
+        # Loading the predictor creates a second runspace. Wait for the first idle prompt.
+        Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action {
+            try { Import-Module CompletionPredictor -Global -ErrorAction Stop }
+            catch { Write-Warning 'CompletionPredictor unavailable. Run Optimize-Profile to configure it again.' }
+        }
+    }
 }
 
 function Register-CustomCompletion {
@@ -765,14 +1021,94 @@ function Resolve-OhMyPoshTheme {
     return $null
 }
 
+function Start-CTTFirstPrompt {
+    # Only overlap rendering for the bundled single-line path/git theme.
+    $settings = $script:CTTOptions
+    if (!$isInteractiveShell -or !$settings.ParallelPrompt -or ${function:Get-Theme_Override} -or
+        $env:POSH_THEME -or $PWD.Provider.Name -ne 'FileSystem' -or
+        !(Test-CTTCache 'CachePrompt') -or ![IO.File]::Exists($settings.PromptScript) -or
+        $settings.Theme -ne "$profileDir\cobalt2.omp.json" -or
+        [IO.File]::GetLastWriteTimeUtc($settings.Theme).Ticks -ne $settings.ThemeTime) { return }
+    try {
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = $settings.CachePromptPath
+        $info.WorkingDirectory = $PWD.ProviderPath
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $env:POSH_SESSION_ID = [guid]::NewGuid().ToString()
+        $env:POSH_CONFIG = $settings.Theme
+        $info.Arguments = "print primary --save-cache --shell=pwsh --shell-version=$($PSVersionTable.PSVersion) --status=0 --no-status=true --terminal-width=$([Console]::WindowWidth)"
+        $proc = [Diagnostics.Process]::new()
+        $proc.StartInfo = $info
+        # Launching the packaged executable is slow. The native delegate runs without this runspace.
+        $script:CTTRender = @{
+            Started = [Threading.Tasks.Task]::Run([Func[bool]]$proc.Start)
+            Process = $proc
+            Location = $PWD.ProviderPath
+            Session = $env:POSH_SESSION_ID
+        }
+    } catch { Write-Verbose $_ }
+}
+
+function Initialize-CTTPrompt {
+    if ($script:CTTPoshPrompt) { return }
+    # Other tools may have wrapped the current prompt. Keep it and load Oh My Posh behind it.
+    $current = $function:prompt
+    & $script:CTTOptions.PromptScript
+    $script:CTTPoshPrompt = if ($function:prompt -ne $current) { $function:prompt } else { { "PS $PWD> " } }
+    Set-Item -Path Function:global:prompt -Value $current
+}
+
 function Initialize-PromptTool {
     if (-not $isInteractiveShell) {
         return
     }
 
-    if (Get-Command -Name 'Get-Theme_Override' -ErrorAction SilentlyContinue) {
+    if (${function:Get-Theme_Override} -or (!$script:CTTOptions.FastChecks -and (Get-Command -Name 'Get-Theme_Override' -ErrorAction SilentlyContinue))) {
         Get-Theme_Override
+    } elseif ($script:CTTOptions.CachePrompt -and (Test-CTTCache 'CachePrompt') -and
+        [IO.File]::Exists($script:CTTOptions.PromptScript) -and
+        $script:CTTOptions.Theme -eq $(if ($env:POSH_THEME) { $env:POSH_THEME } else { "$profileDir\cobalt2.omp.json" }) -and
+        [IO.File]::GetLastWriteTimeUtc($script:CTTOptions.Theme).Ticks -eq $script:CTTOptions.ThemeTime) {
+        $env:POSH_SESSION_ID = if ($script:CTTRender) { $script:CTTRender.Session } else { [guid]::NewGuid().ToString() }
+        $env:POSH_CONFIG = $script:CTTOptions.Theme
+        if ($script:CTTOptions.SecondaryPrompt) { $global:_ompSecondaryPrompt = $script:CTTOptions.SecondaryPrompt }
+        if (!$script:CTTRender) {
+            & $script:CTTOptions.PromptScript
+        } else {
+            # The first prompt is already rendering. Load Oh My Posh when idle or before the second prompt.
+            $script:CTTPoshPrompt = $null
+            Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action { Initialize-CTTPrompt }
+            function global:prompt {
+                if ($script:CTTRender) {
+                    $first = $script:CTTRender
+                    $script:CTTRender = $null
+                    try {
+                        # Waiting is never slower than rendering the same prompt again.
+                        $reader = if ($first.Location -eq $PWD.ProviderPath -and $first.Started.Wait(5000)) {
+                            $first.Process.StandardOutput.ReadToEndAsync()
+                        }
+                        if ($reader -and $reader.Wait(5000) -and $first.Process.WaitForExit(1000) -and
+                            $first.Process.ExitCode -eq 0 -and $reader.Result) {
+                            $output = $reader.Result
+                            # Remove Oh My Posh's line count marker before PSReadLine redraws.
+                            if ($output -match '^\u001b\]7777;(\d+)\u0007') {
+                                Set-PSReadLineOption -ExtraPromptLineCount ([int]$Matches[1])
+                                $output = $output.Substring($Matches[0].Length)
+                            }
+                            return $output
+                        }
+                    } catch { Write-Verbose $_ }
+                    finally { $first.Process.Dispose() }
+                }
+                Initialize-CTTPrompt
+                & $script:CTTPoshPrompt
+            }
+        }
     } elseif (Test-Command oh-my-posh) {
+        if ($script:CTTOptions.CachePrompt) { $script:CTTStale += 'CachePrompt' }
         $theme = Resolve-OhMyPoshTheme
         if ($theme) {
             oh-my-posh init pwsh --config $theme | Invoke-Expression
@@ -783,10 +1119,19 @@ function Initialize-PromptTool {
         Write-Warning 'oh-my-posh is not installed. Run setup.ps1 to install dependencies.'
     }
 
-    if (Test-Command zoxide) {
+    if ($script:CTTOptions.CacheZoxide -and (Test-CTTCache 'CacheZoxide') -and
+        [IO.File]::Exists($script:CTTZoxideCache) -and
+        $script:CTTOptions.ZoxideEnvironment -eq "$env:_ZO_ECHO|$env:_ZO_RESOLVE_SYMLINKS|$env:_ZO_EXCLUDE_DIRS") {
+        . $script:CTTZoxideCache
+    } elseif (Test-Command zoxide) {
+        if ($script:CTTOptions.CacheZoxide) { $script:CTTStale += 'CacheZoxide' }
         Invoke-Expression (& { (zoxide init --cmd z powershell | Out-String) })
     } elseif ($isInteractiveShell) {
         Write-Warning 'zoxide is not installed. Run setup.ps1 to install dependencies.'
+    }
+
+    if ($script:CTTStale) {
+        Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action { Update-CTTCache }
     }
 }
 
@@ -798,6 +1143,7 @@ PowerShell Profile Help
 Profile:
   Edit-Profile      Open the current user's all-hosts profile for editing.
   Invoke-Profile    Reload this profile in the current session.
+  Optimize-Profile  Choose startup options interactively. Use -Status or -Reset.
   Update-Profile    Check for profile updates.
   Update-PowerShell Check for the latest PowerShell release and update with winget.
 
@@ -839,6 +1185,7 @@ Shortcuts:
 
 Set-Alias -Name gp -Value gpush -Force
 
+if ($script:CTTOptions.CachePrompt) { Start-CTTFirstPrompt }
 Initialize-PSReadLine
 Register-CustomCompletion
 Initialize-PromptTool
