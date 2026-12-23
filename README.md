@@ -21,6 +21,12 @@ The profile itself does not install packages, download themes, or upgrade PowerS
 
 After installing, restart Windows Terminal and set your PowerShell font to `CaskaydiaCove NF`.
 
+## Profile updates
+
+The profile checks for a new version every seven days in a background job that starts once the console is idle, so a slow or missing connection does not block the prompt. The check has a five-second limit, keeps the previous version as `Microsoft.PowerShell_profile.ps1.bak`, and the next session reports the update. A failed check is repeated in a later session. Closing the shell cancels it. Run `Get-Job -Name CTT-Update | Receive-Job` in the same session to inspect warnings.
+
+Manual `Update-Profile` downloads stop after ten seconds. Windows PowerShell 5.1 has no background job support for this and uses the same limit at startup. A custom `Update-Profile_Override` still runs in the current session.
+
 ## What's Included
 
 - PSReadLine colors, list-view suggestions, and shell-friendly keybinds.
