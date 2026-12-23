@@ -2,3 +2,6 @@
 *.zip
 *.ttf
 oldprofile.ps1
+*.ps1.bak
+*.ps1.updated
+*.ps1.update.lock

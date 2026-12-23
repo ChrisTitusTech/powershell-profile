@@ -50,7 +50,11 @@ function Save-UriToFile {
 
     $client = New-Object System.Net.WebClient
     try {
-        $client.DownloadFile($Uri, $OutFile)
+        $download = $client.DownloadFileTaskAsync($Uri, $OutFile)
+        if (-not $download.Wait(10000)) {
+            $client.CancelAsync()
+            throw 'The download timed out after 10 seconds.'
+        }
     } finally {
         $client.Dispose()
     }
@@ -138,7 +142,7 @@ function Update-Profile {
 
     $url = "$repo_root/powershell-profile/main/Microsoft.PowerShell_profile.ps1"
     $target = $PROFILE.CurrentUserCurrentHost
-    $tempFile = Join-Path $env:TEMP 'Microsoft.PowerShell_profile.ps1'
+    $tempFile = Join-Path $env:TEMP "CTT-$([guid]::NewGuid()).ps1"
 
     try {
         Save-UriToFile -Uri $url -OutFile $tempFile
@@ -173,11 +177,68 @@ function Update-Profile {
     }
 }
 
+function Start-CTTProfileUpdate {
+    $target = $PROFILE.CurrentUserCurrentHost
+    $url = "$repo_root/powershell-profile/main/Microsoft.PowerShell_profile.ps1"
+    # The worker must not use the caller's runspace or dot-source downloaded code.
+    Start-ThreadJob -Name CTT-Update -ArgumentList $target,$url,$timeFilePath -ScriptBlock {
+        param($target, $url, $stamp)
+        $ErrorActionPreference = 'Stop'
+        $lock = $client = $temp = $null
+        try {
+            $lock = [IO.FileStream]::new("$target.update.lock", 'OpenOrCreate', 'ReadWrite', 'None', 1, [IO.FileOptions]::DeleteOnClose)
+            $current = [IO.File]::ReadAllText($target)
+            $client = [Net.Http.HttpClient]::new()
+            $client.Timeout = [timespan]::FromSeconds(5)
+            $client.MaxResponseContentBufferSize = 1MB
+            # Poll so that closing the shell can stop the job instead of waiting for the timeout.
+            $request = $client.GetStringAsync($url)
+            while (!$request.IsCompleted) { Start-Sleep -Milliseconds 50 }
+            $text = $request.GetAwaiter().GetResult()
+            if ($current -cne $text) {
+                $errors = $null
+                $ast = [Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errors)
+                $functions = $ast.EndBlock.Statements.Where({ $_ -is [Management.Automation.Language.FunctionDefinitionAst] }).Name
+                if ($errors.Count -or 'Update-Profile' -notin $functions) {
+                    throw 'Incompatible profile. Keeping the current version.'
+                }
+                $temp = "$target.$([guid]::NewGuid()).tmp"
+                [IO.File]::WriteAllText($temp, $text)
+                if ([IO.File]::ReadAllText($target) -cne $current -or (Get-Item -LiteralPath $target).LinkType) { return }
+                [IO.File]::Replace($temp, $target, "$target.bak")
+                [IO.File]::WriteAllText("$target.updated", '')
+            }
+            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($stamp))
+            [IO.File]::WriteAllText($stamp, [datetime]::Today.ToString('yyyy-MM-dd',[cultureinfo]::InvariantCulture))
+        } catch { Write-Warning $_ }
+        finally {
+            if ($client) { $client.Dispose() }
+            if ($temp -and [IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+            if ($lock) { $lock.Dispose() }
+        }
+    } | Out-Null
+}
+
 function Invoke-ScheduledProfileUpdate {
+    $notice = "$($PROFILE.CurrentUserCurrentHost).updated"
+    if ($isInteractiveShell -and [IO.File]::Exists($notice)) {
+        Remove-Item -LiteralPath $notice -ErrorAction SilentlyContinue
+        Write-Host 'Profile has been updated. The previous version was saved with a .bak extension.' -ForegroundColor Magenta
+    }
+
     if ($debug -or
         -not $isInteractiveShell -or
         (Test-ProfileIsSymlink) -or
         -not (Test-ProfileUpdateDue -Path $timeFilePath -IntervalDays $updateInterval)) {
+        return
+    }
+
+    # Windows PowerShell 5.1 has no Start-ThreadJob and falls back to a bounded download.
+    if (!${function:Update-Profile_Override} -and $PSVersionTable.PSEdition -eq 'Core') {
+        # The worker does not share this session's location.
+        $script:timeFilePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($timeFilePath)
+        # Loading the job module takes a moment. Wait for the first idle prompt.
+        Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -MaxTriggerCount 1 -SupportEvent -Action { Start-CTTProfileUpdate }
         return
     }
 
